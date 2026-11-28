@@ -294,3 +294,92 @@ func TestSettlerSurvivesWithoutCancel(t *testing.T) {
 	acks, _, _ := ops.counts()
 	assert.Equal(t, 1, acks)
 }
+
+// failureRecorder is an OnSettleFailure hook that keeps what it was told.
+type failureRecorder struct {
+	mu       sync.Mutex
+	failures []SettleFailure
+}
+
+func (r *failureRecorder) hook(_ context.Context, f SettleFailure) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.failures = append(r.failures, f)
+}
+
+func (r *failureRecorder) got() []SettleFailure {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]SettleFailure(nil), r.failures...)
+}
+
+// The automatic settle points discard what Ack and Nack return, so the hook is
+// the only place a failed broker call on that path can be seen. It is told
+// before the caller is, and the caller still gets the error.
+func TestAFailedSettleIsReportedToTheHook(t *testing.T) {
+	ackErr := errors.New("XACK failed")
+	nackErr := errors.New("XNACK failed")
+	ops := &fakeOps{ackErr: ackErr, nackErr: nackErr}
+	rec := &failureRecorder{}
+	s := NewSettler(ops, OnSettleFailure(rec.hook))
+
+	_, err := s.Ack(t.Context())
+	assert.ErrorIs(t, err, ackErr)
+	_, err = s.Nack(t.Context(), "the action threw")
+	assert.ErrorIs(t, err, nackErr)
+
+	assert.Equal(t, []SettleFailure{
+		{Verb: "ack", Err: ackErr},
+		{Verb: "nack", Reason: "the action threw", Err: nackErr},
+	}, rec.got())
+}
+
+// A settle against a stale token sent nothing, which is worth knowing about for
+// the same reason as a broker failure: the delivery is still outstanding.
+func TestAStaleSettleIsReportedToTheHook(t *testing.T) {
+	rec := &failureRecorder{}
+	s := NewSettler(&fakeOps{invalidReason: "channel reconnected"}, OnSettleFailure(rec.hook))
+
+	_, err := s.Ack(t.Context())
+	require.Error(t, err)
+
+	got := rec.got()
+	require.Len(t, got, 1)
+	assert.Equal(t, "ack", got[0].Verb)
+	assert.True(t, IsStale(got[0].Err))
+}
+
+// Success, and finding the delivery already settled, are not failures.
+func TestOnlyFailuresReachTheHook(t *testing.T) {
+	rec := &failureRecorder{}
+	s := NewSettler(&fakeOps{}, OnSettleFailure(rec.hook))
+
+	settled, err := s.Ack(t.Context())
+	require.NoError(t, err)
+	require.True(t, settled)
+
+	settled, err = s.Nack(t.Context(), "too late")
+	require.NoError(t, err)
+	require.False(t, settled)
+
+	assert.Empty(t, rec.got())
+}
+
+// The settle points that motivated the hook: neither SettleOnReturn nor
+// SettleRefused can report the error, so the hook has to hear it.
+func TestTheAutomaticSettlePointsReachTheHook(t *testing.T) {
+	ackErr := errors.New("connection closed")
+	rec := &failureRecorder{}
+	ops := &fakeOps{ackErr: ackErr, nackErr: ackErr}
+	ctx := WithSettler(t.Context(), NewSettler(ops, AutoSettle(), OnSettleFailure(rec.hook)))
+
+	SettleOnReturn(ctx, nil, nil)
+	SettleOnReturn(ctx, &BaseSubscriber{}, errors.New("the action threw"))
+	SettleRefused(ctx, "queue full")
+
+	assert.Equal(t, []SettleFailure{
+		{Verb: "ack", Err: ackErr},
+		{Verb: "nack", Reason: "the action threw", Err: ackErr},
+		{Verb: "nack", Reason: "queue full", Err: ackErr},
+	}, rec.got())
+}
