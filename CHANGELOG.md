@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`OnSettleFailure(fn)` reports a failed `Ack` or `Nack` to the receiver
+  that built the settler.** `SettleOnReturn` and `SettleRefused` settle
+  on the framework's behalf and discard what the settler returns, so a failed
+  acknowledgement on the automatic path — an XACK against a closed connection,
+  say — was reported nowhere. The hook is a `SettlerOption` for `NewSettler`;
+  it is called with a `SettleFailure` (the verb, the nack reason, and the
+  error, including a `StaleError`) on every failed settle, whichever settle
+  point made it and through any wrapper around the settler. The error is still
+  returned to the caller as before.
+
 ### Fixed
 
 - **`Stop()` no longer panics a concurrent publisher with `send on closed

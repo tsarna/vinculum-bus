@@ -126,6 +126,38 @@ func AutoSettle() SettlerOption {
 	return func(s *settler) { s.auto = true }
 }
 
+// SettleFailure describes an Ack or Nack that settled nothing because it
+// failed, for the hook OnSettleFailure registers.
+type SettleFailure struct {
+	// Verb is "ack" or "nack".
+	Verb string
+
+	// Reason is the nack's advisory reason, after truncation; empty for an ack.
+	Reason string
+
+	// Err is the error the settle returned: the broker's, or a StaleError when
+	// the token was no longer valid and nothing was sent.
+	Err error
+}
+
+// OnSettleFailure registers fn to be told of every Ack or Nack on the settler
+// that failed, before the error is returned to the caller.
+//
+// The caller is often in no position to report it. The settle points that
+// settle on the framework's behalf — SettleOnReturn and SettleRefused, from a
+// bus, an async queue, a state machine's event loop — have nowhere to send the
+// error and do not know which broker it came from, so without this a failed
+// acknowledgement on the automatic path is reported nowhere. The receiver that
+// built the settler knows both, and has a logger. Riding on the settler, the
+// hook goes wherever the delivery goes, through any wrapper around it.
+//
+// fn runs on the settling goroutine, so it must be safe for concurrent use and
+// should not block. A settle that found the delivery already settled is not a
+// failure and is not reported.
+func OnSettleFailure(fn func(ctx context.Context, failure SettleFailure)) SettlerOption {
+	return func(s *settler) { s.onFailure = fn }
+}
+
 // NewSettler returns a Settler enforcing the settle-once and staleness rules
 // over ops.
 func NewSettler(ops SettleOps, opts ...SettlerOption) Settler {
@@ -137,20 +169,32 @@ func NewSettler(ops SettleOps, opts ...SettlerOption) Settler {
 }
 
 type settler struct {
-	ops     SettleOps
-	auto    bool
-	settled atomic.Bool
+	ops       SettleOps
+	auto      bool
+	onFailure func(context.Context, SettleFailure)
+	settled   atomic.Bool
 }
 
 func (s *settler) Auto() bool { return s.auto }
 
 func (s *settler) Ack(ctx context.Context) (bool, error) {
-	return s.settle(func() error { return s.ops.Ack(ctx) })
+	settled, err := s.settle(func() error { return s.ops.Ack(ctx) })
+	return s.report(ctx, "ack", "", settled, err)
 }
 
 func (s *settler) Nack(ctx context.Context, reason string) (bool, error) {
 	reason = truncateNackReason(reason)
-	return s.settle(func() error { return s.ops.Nack(ctx, reason) })
+	settled, err := s.settle(func() error { return s.ops.Nack(ctx, reason) })
+	return s.report(ctx, "nack", reason, settled, err)
+}
+
+// report hands a failed settle to the OnSettleFailure hook, if there is one,
+// and passes the result through.
+func (s *settler) report(ctx context.Context, verb, reason string, settled bool, err error) (bool, error) {
+	if err != nil && s.onFailure != nil {
+		s.onFailure(ctx, SettleFailure{Verb: verb, Reason: reason, Err: err})
+	}
+	return settled, err
 }
 
 // maxNackReasonBytes bounds the advisory reason carried with a Nack.
