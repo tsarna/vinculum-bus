@@ -91,6 +91,14 @@ type SettleOps interface {
 	// a channel reconnect — and on some protocols the consequence of using a
 	// stale one is not a failure but settling a *different* message. A
 	// receiver whose tokens cannot go stale returns (true, "").
+	//
+	// It is asked only where a settle is about to be abandoned: before Ack or
+	// Nack in settle, and before Keepalive. A false answer therefore means the
+	// delivery is finished with as far as this settler is concerned, and Ack
+	// and Nack will not be reached for it — so a receiver may treat one as the
+	// delivery leaving its books, and some do, to keep a shutdown from waiting
+	// on an acknowledgement that can no longer be sent. Do not call it
+	// speculatively.
 	Valid() (bool, string)
 }
 
