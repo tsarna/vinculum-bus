@@ -47,9 +47,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     reports. The count comes down by itself after `Ack` and after `Nack`,
     whether or not they reached the broker, and on a `Valid` that answers false
     — guarded, so a settle the settler let be retried releases the delivery
-    once. It replaces a `newSettler(...) (Settler, *ops)` whose only reason to
-    hand its own private ops struct back to its caller was to expose that
-    decrement.
+    once. A receiver no longer needs its own wrapper around `NewSettler` to get
+    at that decrement.
 
   Errors are prefixed with the name the gate was created with and wrap
   `ErrDrained`, `ErrAlreadyStarted`, `ErrStopping` or `ErrStillDelivering`; the

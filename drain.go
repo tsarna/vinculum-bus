@@ -38,10 +38,15 @@ var ErrDrained = errors.New("drained, not restarting")
 var ErrAlreadyStarted = errors.New("already started")
 
 // ErrStopping marks a Start refused because a Stop is still finishing with the
-// previous cycle. Unlike the other two refusals it is transient: the Stop is
-// bounded by whatever bounded the drain before it, so a caller whose job is to
-// start the receiver — a reconnect, a channel recovery — can wait for its own
-// Stop and try again.
+// previous cycle. Unlike the other two refusals it is transient, and the caller
+// that sees it is not the one that has to wait it out — a client's reconnect and
+// its recovery run on separate goroutines, and the Stop belongs to the other
+// one.
+//
+// To wait for it, call Stop and retry: a Stop that finds the cycle already taken
+// waits for the owner to finish with it, including the owner's retire, and is
+// bounded by whatever bounded the drain before it. Its error describes the
+// previous cycle's delivery, not the Start about to be retried.
 //
 // It exists because a Stop gives up the cycle before it waits for the readers,
 // so that a stuck delivery cannot keep a second Stop waiting indefinitely. A
@@ -142,6 +147,23 @@ type hook struct{ cancel context.CancelFunc }
 // The sequence is Start, then Drain(ctx) with a deadline, then Stop. Each is
 // safe to call out of order, twice, or not at all, and each says what it found
 // rather than assuming what went before. Create one with NewDrainGate.
+//
+// # Never call a gate from inside its own loop or retire
+//
+// Drain and Stop wait for the readers to return, so a reader that stops its own
+// receiver waits for itself. retire runs before a second Stop is released, so a
+// retire that stops again waits for the Stop it is part of. Both hang, and a
+// Drain called from a reader does worse than hang the one goroutine: it burns
+// its whole budget and then gives up on the cycle, and every later waiter gives
+// up with it. Start does not hang, but it is refused — it finds the cycle it is
+// being called from.
+//
+// Stopping on noticing that the broker has hung up is the natural thing to reach
+// for from inside a loop, because a closed delivery channel is what that looks
+// like from in there. Return from the loop instead, and leave the stopping to
+// whoever owns the gate: signal the client, or spawn a goroutine to do it. The
+// recovery paths that stop a receiver already run on their own goroutines, which
+// is why this has not bitten anyone yet.
 type DrainGate struct {
 	// name is the receiver's identity, and prefixes every error this gate
 	// returns: `rabbitmq receiver "orders"`, `sqs receiver "jobs"`.
@@ -262,6 +284,10 @@ func (g *DrainGate) Drained() bool {
 // on. A reader returns when readCtx is done — after finishing whatever it
 // already has in hand, which is the whole point of draining — or when its broker
 // stops sending. The cycle is finished when the last of them has returned.
+//
+// loop must not call this gate — see DrainGate. Returning is how a reader whose
+// broker has hung up stops its receiver; calling Stop from in there waits for
+// itself.
 //
 // parent must outlive the deliveries, not the call that starts them. The work a
 // delivery triggers runs long after Start has returned, and its acknowledgement
@@ -441,7 +467,8 @@ func (g *DrainGate) hasGivenUp() bool { return closed(g.gaveUp) }
 //
 // Safe to call before Start, after Stop, or twice — though a second call after
 // one that timed out reports ErrStillDelivering rather than a clean drain, for
-// as long as the delivery it gave up on is still running.
+// as long as the delivery it gave up on is still running. Not safe from inside
+// the loop it is draining, or from a retire; see DrainGate.
 //
 // Terminal: Start refuses afterwards, including on a gate that had not started.
 func (g *DrainGate) Drain(ctx context.Context, stopReading StopReader) error {
@@ -549,37 +576,36 @@ func (g *DrainGate) Drain(ctx context.Context, stopReading StopReader) error {
 	// handled message.
 	finished := func() bool { return stopped && closed(done) }
 
-	if finished() {
+	// One wait, and then one decision. An answer computed inside a select arm
+	// is an answer that depends on which of two ready channels the runtime
+	// happened to pick, and these events arrive together as a matter of course
+	// rather than as a rarity: after a fallback cancel the readers leave in
+	// microseconds, so a drain whose budget was nearly gone reaches its
+	// deadline and its readers' exit in the same instant. The rules below
+	// decide between them, and must do it the same way every time.
+	select {
+	case <-done:
+	case <-g.gaveUp:
+	case <-ctx.Done():
+	}
+
+	if closed(done) {
 		// The loop has gone, so cancelling the read context releases its node
 		// rather than abandoning anything. Deliberately not done before the
 		// wait: it would race the loop's own exit and cut short the backlog
 		// the withdrawal exists to let it finish.
-		stopRead()
-		return nil
-	}
-	if ctx.Err() != nil {
-		g.giveUp(done)
+		//
+		// Clean, unless a fallback cancel is what ended the readers and the
+		// deadline has passed — the one case where their finishing is not the
+		// drain's answer, for the reason finished() gives.
+		if finished() || ctx.Err() == nil {
+			stopRead()
+			return nil
+		}
 		return g.drainTimeout(ctx)
 	}
 
-	select {
-	case <-done:
-		stopRead()
-		return nil
-	case <-g.gaveUp:
-		// Another drain's deadline passed on this same cycle. Waiting on past
-		// it would be the second, unbounded chance the whole bound exists to
-		// refuse — and this drain may well be the one with no deadline at all.
-		if closed(done) {
-			stopRead()
-			return nil
-		}
-		return g.wrap(ErrStillDelivering)
-	case <-ctx.Done():
-		if finished() {
-			stopRead()
-			return nil
-		}
+	if ctx.Err() != nil {
 		// stopRead is deliberately not called. Reading was stopped at the
 		// source, so the loop is finishing what the broker had already sent,
 		// and cutting that short would redeliver messages this drain's whole
@@ -588,6 +614,13 @@ func (g *DrainGate) Drain(ctx context.Context, stopReading StopReader) error {
 		g.giveUp(done)
 		return g.drainTimeout(ctx)
 	}
+
+	// Nothing left but a gaveUp: another drain's deadline passed on this same
+	// cycle. Waiting on past it would be the second, unbounded chance the whole
+	// bound exists to refuse — and this drain may well be the one with no
+	// deadline at all. Checked after this drain's own deadline, so a drain that
+	// ran out of time reports that rather than someone else's verdict.
+	return g.wrap(ErrStillDelivering)
 }
 
 func (g *DrainGate) drainTimeout(ctx context.Context) error {
@@ -674,8 +707,9 @@ func (g *DrainGate) awaitTakenElsewhere(ctx context.Context) error {
 // would let its caller start a second cycle over the top of the first.
 //
 // Safe to call before Start (nothing to do) or repeatedly; repeated calls repeat
-// the answer, as Drain's do. Returns ErrStillDelivering, wrapped, when it left a
-// delivery running.
+// the answer, as Drain's do. Not safe from inside the loop it is stopping, or
+// from the retire it is running; see DrainGate. Returns ErrStillDelivering,
+// wrapped, when it left a delivery running.
 func (g *DrainGate) Stop(retire func(abandoned bool)) error {
 	g.mu.Lock()
 	cyc := g.cur
@@ -707,12 +741,13 @@ func (g *DrainGate) Stop(retire func(abandoned bool)) error {
 		// not go on to tear down what the owner is still using, nor start a
 		// second cycle while the first is alive.
 		//
-		// Waiting on retired alone, with no gaveUp arm beside it, which is the
-		// one place in this type that would be wrong. The owner's own wait has
-		// that arm, so a drain that gave up releases the owner, the owner runs
-		// retire, and retired closes: this wait is bounded by the owner's,
-		// which is bounded by the drain's. An arm here would instead return
-		// *alongside* the retire it is meant to wait for.
+		// Waiting on retired alone, deliberately with no gaveUp arm beside it.
+		// This is the one wait in the type where such an arm would be wrong:
+		// it would return *alongside* the retire it exists to wait for. It is
+		// also unnecessary, because the owner's own wait has that arm — a
+		// drain that gave up releases the owner, the owner runs retire, and
+		// retired closes. So this wait is bounded by the owner's, which is
+		// bounded by the drain's.
 		if retired != nil {
 			<-retired
 		}

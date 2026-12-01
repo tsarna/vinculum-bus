@@ -163,7 +163,10 @@ err := g.Start(lifeCtx, 1, func(readCtx, workCtx context.Context) {
         select {
         case <-readCtx.Done():
             return                       // told to stop reading
-        case d := <-deliveries:
+        case d, ok := <-deliveries:
+            if !ok {
+                return                   // the broker stopped sending
+            }
             handle(workCtx, d)           // every delivery and settle rides on work
         }
     }
@@ -198,7 +201,16 @@ client's reconnect and recovery paths both end in `Start`, and anything short of
 a permanent refusal leaves a window in which one of them goes back to consuming
 during the phase that waits for it to have stopped. A `Start` that arrives while
 a `Stop` is still finishing with the previous cycle gets `ErrStopping` instead,
-which is transient — a reconnect can wait for its own `Stop` and try again.
+which is transient. The caller that sees it is not the one that has to wait it
+out — the `Stop` belongs to the recovery goroutine, not the reconnect — so the
+way to wait is to call `Stop` and retry: a `Stop` that finds the cycle already
+taken waits for the owner to finish with it.
+
+Never call a gate from inside its own `loop` or its own `retire`. `Drain` and
+`Stop` wait for the readers to return, so a reader that stops its own receiver
+waits for itself, and a `retire` that stops again waits for the `Stop` it is part
+of. A loop whose broker has hung up returns; the stopping belongs to whoever owns
+the gate.
 
 `Track` is `NewSettler` plus the count a shutdown waits on:
 
