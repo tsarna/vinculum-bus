@@ -7,6 +7,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`DrainGate` carries the drain lifecycle a receiver shares with every other
+  receiver.** Stopping an inbound receiver is two steps, not one: stop being
+  sent work and finish what you already have, bounded by a deadline because the
+  work is user-supplied; then give up the resources the acknowledgements were
+  travelling over. Everything about those two steps is the same for every
+  protocol except how reading stops — cancelling the context the reads block on
+  for most, withdrawing a consumer for AMQP, whose delivery tags die with the
+  channel their acknowledgements travel over.
+
+  So the gate owns the lifecycle and takes the divergence as a hook:
+
+  - `Start(parent, readers, loop)` installs a read cycle and spawns `loop` as
+    `readers` goroutines, each handed a read context (how it is told to stop
+    reading) and a work context (what every delivery and settle must ride on,
+    derived from it, so cancelling work ends reading too). A second `Start`
+    returns `ErrAlreadyStarted`; one after a drain returns `ErrDrained`,
+    including on a gate that had not started when the drain arrived, because a
+    client's reconnect path ends in `Start` and draining is a shutdown rather
+    than a pause. One that lands while a `Stop` is still finishing with the
+    previous cycle returns `ErrStopping`, which is transient: a `Stop` gives up
+    the cycle before it waits for the readers, so that a stuck delivery cannot
+    keep another `Stop` waiting, and a `Start` in that window would otherwise
+    install a second cycle over a live one and leave two readers consuming at
+    once.
+  - `Drain(ctx, stopReading)` stops reading and waits for the readers, bounded
+    by `ctx`. `stopReading` is nil for a receiver whose reads block on the read
+    context; one that asks its broker instead reports whether it succeeded, and
+    the gate cancels as the backstop when it did not.
+  - `Stop(retire)` cancels the work context and waits for the readers — except
+    where a drain already gave them a bounded chance and they did not take it,
+    because the one thing stuck work must never be able to do is stop a process
+    from exiting. `retire` is the receiver's last act on the cycle, run once, on
+    the goroutine that owned it, before any other `Stop` is released.
+  - `Track(ops, opts...)` returns a `Settler` over `ops` and the `Abandon` for
+    the paths that reach no settle at all, and keeps the count `Unsettled()`
+    reports. The count comes down by itself after `Ack` and after `Nack`,
+    whether or not they reached the broker, and on a `Valid` that answers false
+    — guarded, so a settle the settler let be retried releases the delivery
+    once. It replaces a `newSettler(...) (Settler, *ops)` whose only reason to
+    hand its own private ops struct back to its caller was to expose that
+    decrement.
+
+  Errors are prefixed with the name the gate was created with and wrap
+  `ErrDrained`, `ErrAlreadyStarted`, `ErrStopping` or `ErrStillDelivering`; the
+  gate does not log, so a caller that logs them does not log them twice.
+
 ## [0.21.0] - 2026-11-28
 
 ### Added
