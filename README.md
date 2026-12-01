@@ -155,9 +155,13 @@ protocol except how reading stops, so that is the one thing it takes as a hook:
 ```go
 g := bus.NewDrainGate(`mqtt receiver "sensors"`)   // the name prefixes every error
 
-// Do the broker I/O that registers the receiver first, and undo it if the
-// gate refuses: Start and the refusal are one critical section, so a drain
-// cannot land between them — but it can land during the registration.
+// Ask before registering, so a refusal the gate can already see costs no
+// broker traffic — and undo the registration if it refuses anyway: Start and
+// the refusal are one critical section, so a drain cannot land between them,
+// but it can land during the registration.
+if err := g.StartRefusal(); err != nil {
+    return err
+}
 err := g.Start(lifeCtx, 1, func(readCtx, workCtx context.Context) {
     for {
         select {
@@ -205,6 +209,14 @@ which is transient. The caller that sees it is not the one that has to wait it
 out — the `Stop` belongs to the recovery goroutine, not the reconnect — so the
 way to wait is to call `Stop` and retry: a `Stop` that finds the cycle already
 taken waits for the owner to finish with it.
+
+`StartRefusal()` is how to ask in advance, and it returns the error rather than a
+bool because that distinction is the point: a caller that collapses `ErrStopping`
+into `ErrAlreadyStarted` either waits out a condition that will not clear, or
+stops a receiver another goroutine is still using. It is advisory, like
+`Drained()` — a drain can land immediately after the answer — so it is worth
+asking before an expensive registration, never instead of reading `Start`'s
+error.
 
 Never call a gate from inside its own `loop` or its own `retire`. `Drain` and
 `Stop` wait for the readers to return, so a reader that stops its own receiver
