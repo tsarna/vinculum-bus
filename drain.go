@@ -277,6 +277,33 @@ func (g *DrainGate) Drained() bool {
 	return g.drained
 }
 
+// StartRefusal reports the error Start would return if it were called now, or
+// nil if it would install a cycle.
+//
+// Advisory, with the same caveat as Drained and for the same reason: the answer
+// can be stale by the time the caller reads it, and the one that counts is
+// Start's own, taken under the lock that installs the cycle. Never branch on
+// this instead of reading Start's error.
+//
+// It exists because registering a receiver with its broker is a round trip that
+// has to happen *before* Start — the cycle must not be installed for a consumer
+// that failed to register — so a refusal Start could only give afterwards is
+// paid for in broker traffic, and undone in more of it. Worse than wasted, on
+// some protocols: a second consumer registered under the same name as a live one
+// is a channel-level error on AMQP, so a refusal that costs nothing here costs a
+// channel there.
+//
+// Preferred over Drained for exactly that check, because it answers with the
+// gate's whole state rather than one flag — and because the distinction between
+// its answers is load-bearing. ErrStopping is transient and ErrAlreadyStarted is
+// not, and a caller that collapses them either waits out a condition that will
+// not clear or stops a receiver another goroutine is still using.
+func (g *DrainGate) StartRefusal() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.refuseStart()
+}
+
 // Start installs a read cycle and spawns readers goroutines running loop.
 //
 // Each reader is handed both contexts: readCtx, which is how it is told to stop

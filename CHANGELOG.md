@@ -50,6 +50,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     once. A receiver no longer needs its own wrapper around `NewSettler` to get
     at that decrement.
 
+  `Drained()` and `StartRefusal()` answer in advance, for a receiver that has to
+  register with its broker before it can call `Start` and would rather not
+  register at all than register and undo it. `StartRefusal()` gives the error
+  `Start` would give, so the two cannot disagree and the caller keeps the
+  distinction that matters: `ErrStopping` is a condition to wait out, where
+  `ErrAlreadyStarted` is not. Both are advisory — a drain can land immediately
+  after either answer, and the one that counts is `Start`'s, taken under the
+  lock that installs the cycle.
+
   Errors are prefixed with the name the gate was created with and wrap
   `ErrDrained`, `ErrAlreadyStarted`, `ErrStopping` or `ErrStillDelivering`; the
   gate does not log, so a caller that logs them does not log them twice.

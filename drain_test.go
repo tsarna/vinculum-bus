@@ -646,6 +646,50 @@ func TestDrainGateDrainAndStopGiveUpTogether(t *testing.T) {
 	assert.ErrorIs(t, h.gate.Drain(context.Background(), nil), ErrStillDelivering)
 }
 
+// The other half of that, and the ordinary case rather than the stuck one: a
+// Drain that finds the cycle already taken by a Stop waits for the delivery and
+// reports a clean drain when it finishes inside the budget.
+//
+// A drain is a promise that what the broker had already sent has been handled,
+// and the promise has to hold whoever happens to be holding the cycle. Reporting
+// the delivery gone because another waiter got there first would be a drain that
+// says nothing was in flight while something was.
+func TestDrainGateDrainBehindAStopIsCleanWhenTheDeliveryFinishes(t *testing.T) {
+	h := newGateHarness(t, `test receiver "patient behind a stop"`)
+
+	require.NoError(t, h.start(1))
+	h.waitEntered(1)
+
+	// A Stop from a recovery path, waiting for the delivery when the shutdown's
+	// drain arrives.
+	stopped := make(chan error, 1)
+	go func() { stopped <- h.gate.Stop(nil) }()
+	require.Eventually(t, func() bool {
+		return h.gate.stillRunning()
+	}, settleWait, time.Millisecond, "the Stop should have taken charge of the cycle")
+
+	// Released only once the drain is committed to waiting. Drain records the
+	// gate as drained before it goes looking for the cycle, so that flag is the
+	// barrier — and from there the only way past the wait is the delivery
+	// finishing, which cannot happen until the release below. Releasing first
+	// instead lets the drain find the delivery already done and take the fast
+	// path, which is the arm that was already covered: the test then passes
+	// whatever the waiting arm does.
+	drainErr := make(chan error, 1)
+	go func() { drainErr <- h.gate.Drain(context.Background(), nil) }()
+	require.Eventually(t, h.gate.Drained, settleWait, time.Millisecond,
+		"the drain never got as far as looking for the cycle")
+	h.releaseLoops()
+
+	select {
+	case err := <-drainErr:
+		assert.NoError(t, err, "a drain whose delivery finished inside the budget is clean")
+	case <-time.After(settleWait):
+		t.Fatal("the drain never noticed the delivery it was waiting on finish")
+	}
+	assert.NoError(t, <-stopped)
+}
+
 // A Stop gives up the cycle before it waits for the readers, so that a stuck
 // delivery cannot keep another Stop waiting indefinitely. A Start landing in
 // that window must be refused: a client's recovery and reconnect paths run on
@@ -1189,4 +1233,35 @@ func TestDrainGateErrorsNameTheReceiver(t *testing.T) {
 	require.NoError(t, anonymous.Drain(context.Background(), nil))
 	err = anonymous.Start(context.Background(), 1, func(context.Context, context.Context) {})
 	assert.Equal(t, ErrDrained, err)
+}
+
+// StartRefusal answers with whatever Start would answer, so that a receiver can
+// decline before it registers with its broker rather than after — and tell the
+// transient refusal from the permanent one, which is the whole reason it returns
+// an error rather than a bool.
+func TestDrainGateStartRefusalAnswersAsStartWould(t *testing.T) {
+	h := newGateHarness(t, `test receiver "asked first"`)
+
+	assert.NoError(t, h.gate.StartRefusal(), "nothing has started, so a Start would install a cycle")
+
+	require.NoError(t, h.start(1))
+	h.waitEntered(1)
+	assert.ErrorIs(t, h.gate.StartRefusal(), ErrAlreadyStarted)
+
+	// While a Stop holds the cycle the refusal is the transient one, which a
+	// caller waits out rather than treating as a failure.
+	stopped := make(chan error, 1)
+	go func() { stopped <- h.gate.Stop(nil) }()
+	require.Eventually(t, func() bool {
+		return errors.Is(h.gate.StartRefusal(), ErrStopping)
+	}, settleWait, time.Millisecond, "a Start refused by a Stop in progress should be transient")
+
+	h.releaseLoops()
+	require.NoError(t, <-stopped)
+	assert.NoError(t, h.gate.StartRefusal(), "the Stop has finished with the cycle")
+
+	// And after a drain it is the permanent one, for a gate that never started.
+	fresh := NewDrainGate("")
+	require.NoError(t, fresh.Drain(context.Background(), nil))
+	assert.ErrorIs(t, fresh.StartRefusal(), ErrDrained)
 }
