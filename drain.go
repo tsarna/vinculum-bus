@@ -444,8 +444,6 @@ func (g *DrainGate) giveUp(done chan struct{}) {
 	g.gaveUpOnce.Do(func() { close(g.gaveUp) })
 }
 
-func (g *DrainGate) hasGivenUp() bool { return closed(g.gaveUp) }
-
 // Drain stops the receiver reading and waits for its readers to finish what they
 // already have. It leaves everything else alone: the connection stays open, no
 // settle token is retired, and every delivery already handed out can still be
@@ -633,8 +631,9 @@ func (g *DrainGate) drainTimeout(ctx context.Context) error {
 // It waits only when nothing has given up on the delivery yet — which is the
 // case of a Stop from a recovery or reconnect path, still waiting when a
 // shutdown's Drain arrives. After a drain has already timed out on it, waiting
-// again would hand the stuck work a second chance to hold up the process, so the
-// condition is reported straight away instead.
+// again would hand the stuck work a second chance to hold up the process, so it
+// returns at once instead — with its own deadline if that has passed too, and
+// otherwise with the condition.
 func (g *DrainGate) awaitTakenElsewhere(ctx context.Context) error {
 	p := g.stillDelivering.Load()
 	if p == nil {
@@ -647,29 +646,31 @@ func (g *DrainGate) awaitTakenElsewhere(ctx context.Context) error {
 	if closed(done) {
 		return nil
 	}
-	if g.hasGivenUp() {
-		return g.wrap(ErrStillDelivering)
-	}
 
+	// One wait, and then one decision, for the reason the owning drain's wait
+	// gives. The gaveUp arm is what keeps this from waiting at all once a drain
+	// has timed out on this delivery: it is already closed, so the select
+	// returns at once.
 	select {
 	case <-done:
-		return nil
 	case <-g.gaveUp:
-		// Another drain's deadline passed first. Waiting on past it would be
-		// the second chance the check above refuses a drain that arrives later.
-		if closed(done) {
-			return nil
-		}
-		return g.wrap(ErrStillDelivering)
 	case <-ctx.Done():
-		// Both may be ready at once, and a delivery that finished at the
-		// deadline was handled, so it is not a timeout.
-		if closed(done) {
-			return nil
-		}
+	}
+
+	if closed(done) {
+		// A delivery that finished at the deadline was handled, so it is not a
+		// timeout — whichever of the two the select happened to pick.
+		return nil
+	}
+	if ctx.Err() != nil {
 		g.giveUp(done)
 		return g.drainTimeout(ctx)
 	}
+	// Another drain's deadline passed first. Waiting on past it would be the
+	// second, unbounded chance the whole bound exists to refuse. Checked after
+	// this drain's own deadline, so a drain that ran out of time reports that
+	// rather than someone else's verdict.
+	return g.wrap(ErrStillDelivering)
 }
 
 // Stop cancels the context every delivery and settle rides on, waits for the

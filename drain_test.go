@@ -496,6 +496,39 @@ func TestDrainGateStopAfterATimedOutDrainDoesNotWait(t *testing.T) {
 	assert.True(t, abandoned, "retire should be told the delivery was still running")
 }
 
+// A drain that ran out of time reports that, rather than the verdict of whoever
+// gave up on this delivery before it.
+//
+// Both are errors, so nothing downstream behaves differently — but one of them
+// is what gets logged, and "drain: context deadline exceeded" against a
+// component names a budget an operator can change. ErrStillDelivering in its
+// place describes someone else's drain and sends them looking for the wrong
+// thing.
+func TestDrainGateADrainOutOfTimeReportsItsOwnDeadline(t *testing.T) {
+	h := newGateHarness(t, `test receiver "two drains"`)
+
+	require.NoError(t, h.start(1))
+	h.waitEntered(1)
+
+	// The first drain takes the cycle, runs out of time on the reader, and
+	// gives up on it.
+	first, cancelFirst := context.WithTimeout(context.Background(), shortDeadline)
+	defer cancelFirst()
+	require.Error(t, h.gate.Drain(first, nil))
+
+	// The second finds the cycle taken and the delivery given up on, with its
+	// own budget already gone.
+	second, cancelSecond := context.WithCancel(context.Background())
+	cancelSecond()
+
+	var err error
+	returnsWithin(t, settleWait, "a second drain with no budget left", func() {
+		err = h.gate.Drain(second, nil)
+	})
+
+	assert.ErrorIs(t, err, context.Canceled, "got %v", err)
+}
+
 // A Stop with no Drain before it waits for the delivery in flight, however long
 // it runs. That is what makes an ordinary shutdown not redeliver its last
 // message, and it is why the bounded shutdown is Drain(ctx) and then Stop.
