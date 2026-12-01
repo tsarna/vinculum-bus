@@ -141,6 +141,96 @@ The bus itself never settles anything and never inspects a `Settler`. Settling
 is the receiver's contract with its broker; what lives here is only the
 vocabulary its consumers need in common.
 
+### Draining a Receiver
+
+Stopping a receiver is two steps. First it stops being sent work and finishes
+what it already has, bounded by a deadline — the work is user-supplied, and a
+stuck expression must never be able to stop a process exiting. Then, once the
+pipeline behind it has emptied, it gives up the resources the acknowledgements
+were travelling over.
+
+`DrainGate` is that lifecycle. Everything about it is the same for every
+protocol except how reading stops, so that is the one thing it takes as a hook:
+
+```go
+g := bus.NewDrainGate(`mqtt receiver "sensors"`)   // the name prefixes every error
+
+// Do the broker I/O that registers the receiver first, and undo it if the
+// gate refuses: Start and the refusal are one critical section, so a drain
+// cannot land between them — but it can land during the registration.
+err := g.Start(lifeCtx, 1, func(readCtx, workCtx context.Context) {
+    for {
+        select {
+        case <-readCtx.Done():
+            return                       // told to stop reading
+        case d, ok := <-deliveries:
+            if !ok {
+                return                   // the broker stopped sending
+            }
+            handle(workCtx, d)           // every delivery and settle rides on work
+        }
+    }
+})
+```
+
+`readCtx` is derived from `workCtx`, so cancelling work ends reading too — and
+delivering on `readCtx` instead would mean the thing that stops reading also
+cancels the acknowledgement the work was about to produce.
+
+The shutdown is a drain and then a stop:
+
+```go
+// nil: the reads block on readCtx, so cancelling it is the whole mechanism.
+if err := g.Drain(ctx, nil); err != nil {
+    logger.Warn("did not drain cleanly", zap.Error(err))
+}
+// Waits for the readers — unless a drain already gave up on them.
+if err := g.Stop(nil); err != nil {
+    logger.Warn("stopped with work in flight", zap.Error(err))
+}
+```
+
+A receiver that has to ask its broker to stop sending passes a hook instead, and
+says whether it managed it; the gate cancels as the backstop when it did not.
+`Stop` takes the mirror hook, for a last act on the cycle — retiring the settle
+tokens it handed out, committing what it still can — run once, on the goroutine
+that owned the cycle, before any other `Stop` is released.
+
+Draining is terminal: `Start` afterwards returns `ErrDrained`, because a
+client's reconnect and recovery paths both end in `Start`, and anything short of
+a permanent refusal leaves a window in which one of them goes back to consuming
+during the phase that waits for it to have stopped. A `Start` that arrives while
+a `Stop` is still finishing with the previous cycle gets `ErrStopping` instead,
+which is transient. The caller that sees it is not the one that has to wait it
+out — the `Stop` belongs to the recovery goroutine, not the reconnect — so the
+way to wait is to call `Stop` and retry: a `Stop` that finds the cycle already
+taken waits for the owner to finish with it.
+
+Never call a gate from inside its own `loop` or its own `retire`. `Drain` and
+`Stop` wait for the readers to return, so a reader that stops its own receiver
+waits for itself, and a `retire` that stops again waits for the `Stop` it is part
+of. A loop whose broker has hung up returns; the stopping belongs to whoever owns
+the gate.
+
+`Track` is `NewSettler` plus the count a shutdown waits on:
+
+```go
+settler, abandon := g.Track(myDeliveryOps, bus.AutoSettle())
+ctx = bus.WithSettler(ctx, settler)
+...
+if bus.DispositionOf(subscriber) == bus.Observed {
+    abandon()   // nothing will settle this one, so release it by hand
+}
+
+g.Unsettled()   // settles that are still coming, which is what teardown waits for
+```
+
+The count comes down by itself after `Ack` and after `Nack` — whether or not
+they reached the broker, since waiting longer for a broker that is refusing
+acknowledgements does not produce one — and on a `Valid` that answers false,
+which is where a delivery stops being this receiver's to settle. `abandon` is
+only for the paths that reach no settle at all, and is never deferred.
+
 ### Creating EventBus
 
 #### Builder Pattern
