@@ -774,8 +774,14 @@ func (g *DrainGate) Stop(retire func(abandoned bool)) error {
 		// it would return *alongside* the retire it exists to wait for. It is
 		// also unnecessary, because the owner's own wait has that arm — a
 		// drain that gave up releases the owner, the owner runs retire, and
-		// retired closes. So this wait is bounded by the owner's, which is
-		// bounded by the drain's.
+		// retired closes. So this wait is bounded by the owner's, and never
+		// outlasts it.
+		//
+		// Which is to say: bounded by a drain's deadline where there is a
+		// drain, and by the delivery itself where there is not — exactly as the
+		// owner's is. A Stop with no Drain before it waits for the work in
+		// flight however long it runs, and a second Stop waits with it. The
+		// bounded shutdown is Drain(ctx) and then Stop.
 		if retired != nil {
 			<-retired
 		}
