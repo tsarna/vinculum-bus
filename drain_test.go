@@ -49,6 +49,7 @@ type gateHarness struct {
 	workCtx       context.Context
 	readErrAtExit error
 	sawReadErr    bool
+	cycle         CycleID
 }
 
 func newGateHarness(t *testing.T, name string) *gateHarness {
@@ -67,7 +68,19 @@ func newGateHarness(t *testing.T, name string) *gateHarness {
 func (h *gateHarness) start(readers int) error {
 	// context.Background rather than the test's: the gate's own cancels are
 	// then the only thing that can end a reader, which is what is under test.
-	return h.gate.Start(context.Background(), readers, h.loop)
+	id, err := h.gate.Start(context.Background(), readers, h.loop)
+	h.mu.Lock()
+	h.cycle = id
+	h.mu.Unlock()
+	return err
+}
+
+// cycleID is the id of the cycle the last start installed, zero if that start
+// was refused.
+func (h *gateHarness) cycleID() CycleID {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.cycle
 }
 
 func (h *gateHarness) loop(readCtx, workCtx context.Context) {
@@ -891,12 +904,14 @@ func TestDrainGateWaitsForEveryReader(t *testing.T) {
 func TestDrainGateRefusesACycleWithNoReaders(t *testing.T) {
 	h := newGateHarness(t, `test receiver "no readers"`)
 
-	err := h.gate.Start(context.Background(), 0, h.loop)
+	id, err := h.gate.Start(context.Background(), 0, h.loop)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "at least 1")
+	assert.False(t, id.Valid(), "a refused start names no cycle")
 
-	err = h.gate.Start(context.Background(), 1, nil)
+	id, err = h.gate.Start(context.Background(), 1, nil)
 	require.Error(t, err)
+	assert.False(t, id.Valid(), "a refused start names no cycle")
 
 	// Refused, so nothing was installed: a start that can succeed still can.
 	h.obeyRead = true
@@ -1223,7 +1238,7 @@ func TestDrainGateErrorsNameTheReceiver(t *testing.T) {
 	g := NewDrainGate(`rabbitmq receiver "orders"`)
 	require.NoError(t, g.Drain(context.Background(), nil))
 
-	err := g.Start(context.Background(), 1, func(context.Context, context.Context) {})
+	_, err := g.Start(context.Background(), 1, func(context.Context, context.Context) {})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `rabbitmq receiver "orders"`)
 	assert.ErrorIs(t, err, ErrDrained)
@@ -1231,7 +1246,7 @@ func TestDrainGateErrorsNameTheReceiver(t *testing.T) {
 	// A gate with no name is still usable, and says only what happened.
 	anonymous := NewDrainGate("")
 	require.NoError(t, anonymous.Drain(context.Background(), nil))
-	err = anonymous.Start(context.Background(), 1, func(context.Context, context.Context) {})
+	_, err = anonymous.Start(context.Background(), 1, func(context.Context, context.Context) {})
 	assert.Equal(t, ErrDrained, err)
 }
 
@@ -1264,4 +1279,309 @@ func TestDrainGateStartRefusalAnswersAsStartWould(t *testing.T) {
 	fresh := NewDrainGate("")
 	require.NoError(t, fresh.Drain(context.Background(), nil))
 	assert.ErrorIs(t, fresh.StartRefusal(), ErrDrained)
+}
+
+// --- Cycle identity -------------------------------------------------------
+//
+// A gate is stopped by whichever path is undoing its own work, and in a client
+// those are several: a connect cleaning up a later failure, a channel recovery
+// finding its connection replaced, a reconnect replacing everything. Stop takes
+// whatever cycle is installed, so one of them can end a cycle another has just
+// installed — and a receiver with no reader and a live consumer registration is
+// a queue that is silently not consumed, with a healthy channel and so nothing
+// to restart it. These pin the scoped alternative.
+
+// The interleaving from vinculum-rabbitmq#27, as the gate sees it: a cycle is
+// taken and retired by another path, a newer one is installed, and the first
+// cycle's owner then tries to roll back.
+func TestStopCycleLeavesANewerCycleAlone(t *testing.T) {
+	h := newGateHarness(t, `test receiver "rolled back"`)
+	h.obeyRead = true
+
+	require.NoError(t, h.start(1))
+	first := h.cycleID()
+	h.waitEntered(1)
+
+	// Another path takes the cycle and finishes with it, exactly as the
+	// reconnect's setup does before it starts its own.
+	require.NoError(t, h.gate.Stop(nil))
+	h.waitExited(1)
+
+	require.NoError(t, h.start(1))
+	second := h.cycleID()
+	h.waitEntered(1)
+	require.NotEqual(t, first, second, "a second Start installs a cycle of its own")
+
+	var retires atomic.Int64
+	require.NoError(t, h.gate.StopCycle(first, func(bool) { retires.Add(1) }),
+		"the named cycle's readers had finished, so its rollback has nothing to report")
+
+	assert.Zero(t, retires.Load(), "retire belongs to the cycle that was stopped, and this one was not")
+	assert.ErrorIs(t, h.gate.StartRefusal(), ErrAlreadyStarted,
+		"the newer cycle must still be installed")
+	readCtx, _ := h.contexts()
+	assert.NoError(t, readCtx.Err(), "the newer cycle must still be reading")
+
+	// And the newer cycle's own owner can still end it.
+	require.NoError(t, h.gate.StopCycle(second, func(bool) { retires.Add(1) }))
+	assert.Equal(t, int64(1), retires.Load(), "the owner's retire runs")
+	h.waitExited(1)
+}
+
+// A rollback's next act is on the resources its loop was reading from — closing
+// the channel the deliveries arrived on. So a StopCycle whose cycle another Stop
+// is still finishing with waits for that Stop, retire included, rather than
+// returning to a caller that would pull the channel out from under a live loop.
+func TestStopCycleWaitsForAStopThatTookItsCycle(t *testing.T) {
+	h := newGateHarness(t, `test receiver "taken elsewhere"`)
+
+	require.NoError(t, h.start(1))
+	id := h.cycleID()
+	h.waitEntered(1)
+
+	// The owner blocks: the reader is inside a delivery that only release ends.
+	var retired atomic.Bool
+	owned := make(chan error, 1)
+	go func() { owned <- h.gate.Stop(func(bool) { retired.Store(true) }) }()
+	require.Eventually(t, func() bool {
+		return errors.Is(h.gate.StartRefusal(), ErrStopping)
+	}, settleWait, time.Millisecond, "the Stop should have taken the cycle")
+
+	scoped := make(chan error, 1)
+	go func() { scoped <- h.gate.StopCycle(id, nil) }()
+
+	select {
+	case err := <-scoped:
+		t.Fatalf("StopCycle returned while the owner was still finishing with the cycle: %v", err)
+	case <-time.After(10 * time.Millisecond):
+	}
+
+	h.releaseLoops()
+	require.NoError(t, <-owned)
+
+	select {
+	case err := <-scoped:
+		require.NoError(t, err, "the readers finished, so there is nothing to report")
+		assert.True(t, retired.Load(), "the owner's retire must have run before this returned")
+	case <-time.After(settleWait):
+		t.Fatal("StopCycle did not return once the owner had finished")
+	}
+}
+
+// Where it does own the cycle, it is Stop: same wait, same retire, same verdict
+// on a delivery a drain already gave up on.
+func TestStopCycleIsStopWhenItOwnsTheCycle(t *testing.T) {
+	h := newGateHarness(t, `test receiver "owned"`)
+
+	require.NoError(t, h.start(1))
+	id := h.cycleID()
+	h.waitEntered(1)
+
+	ctx, cancel := context.WithTimeout(context.Background(), shortDeadline)
+	defer cancel()
+	require.Error(t, h.gate.Drain(ctx, nil))
+
+	var abandoned bool
+	var err error
+	returnsWithin(t, settleWait, "StopCycle after a drain that gave up", func() {
+		err = h.gate.StopCycle(id, func(a bool) { abandoned = a })
+	})
+
+	assert.ErrorIs(t, err, ErrStillDelivering)
+	assert.True(t, abandoned, "retire should be told the delivery was still running")
+}
+
+// A zero CycleID is refused rather than read as "whatever is current". A caller
+// holding one either never captured the id or has already given the cycle up,
+// and both are the mistake a scoped stop exists to prevent — so the quiet
+// no-op is as wrong as the untied stop.
+func TestStopCycleRefusesAZeroCycleID(t *testing.T) {
+	h := newGateHarness(t, `test receiver "no id"`)
+	h.obeyRead = true
+
+	require.NoError(t, h.start(1))
+	h.waitEntered(1)
+
+	var retires atomic.Int64
+	err := h.gate.StopCycle(CycleID{}, func(bool) { retires.Add(1) })
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "zero CycleID")
+	assert.Contains(t, err.Error(), `test receiver "no id"`, "the error names the receiver, as every other does")
+
+	assert.Zero(t, retires.Load())
+	assert.ErrorIs(t, h.gate.StartRefusal(), ErrAlreadyStarted, "nothing was stopped")
+	readCtx, _ := h.contexts()
+	assert.NoError(t, readCtx.Err(), "nothing was stopped")
+
+	assert.False(t, CycleID{}.Valid())
+	assert.True(t, h.cycleID().Valid())
+}
+
+// ErrStopping's remedy. A Start refused because another goroutine's Stop is
+// still finishing is worth retrying, and this is the wait for it: Stop would
+// also wait, but a Stop is not a wait — if the refusal clears first it ends
+// whatever cycle is current, which is how vinculum-rabbitmq#27 happens.
+func TestAwaitStoppedWaitsOutTheRefusalAndStopsNothing(t *testing.T) {
+	h := newGateHarness(t, `test receiver "waited out"`)
+
+	assert.NoError(t, h.gate.AwaitStopped(context.Background()),
+		"nothing has started, so there is no Stop to wait for")
+
+	require.NoError(t, h.start(1))
+	h.waitEntered(1)
+	assert.NoError(t, h.gate.AwaitStopped(context.Background()),
+		"a live cycle is not a Stop in progress")
+
+	var retired atomic.Bool
+	owned := make(chan error, 1)
+	go func() { owned <- h.gate.Stop(func(bool) { retired.Store(true) }) }()
+	require.Eventually(t, func() bool {
+		return errors.Is(h.gate.StartRefusal(), ErrStopping)
+	}, settleWait, time.Millisecond, "the Stop should have taken the cycle")
+
+	// Bounded, which Stop-as-a-wait is not: the caller holds a connect's
+	// deadline and the delivery here is one nothing can interrupt.
+	ctx, cancel := context.WithTimeout(context.Background(), shortDeadline)
+	defer cancel()
+	err := h.gate.AwaitStopped(ctx)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Contains(t, err.Error(), `test receiver "waited out"`)
+
+	waited := make(chan error, 1)
+	go func() { waited <- h.gate.AwaitStopped(context.Background()) }()
+	select {
+	case err := <-waited:
+		t.Fatalf("AwaitStopped returned while the Stop was still finishing: %v", err)
+	case <-time.After(10 * time.Millisecond):
+	}
+
+	h.releaseLoops()
+	require.NoError(t, <-owned)
+
+	select {
+	case err := <-waited:
+		require.NoError(t, err)
+		assert.True(t, retired.Load(), "the wait is for the owner's retire, not only for its readers")
+	case <-time.After(settleWait):
+		t.Fatal("AwaitStopped did not return once the Stop had finished")
+	}
+
+	// It stopped nothing, so the receiver can be started again.
+	h.obeyRead = true
+	assert.NoError(t, h.gate.StartRefusal())
+	require.NoError(t, h.start(1))
+}
+
+// A stop reports on the cycle it was given, not on whichever cycle a Drain or a
+// Stop published last. Without the id there is one gate-wide answer, and after a
+// restart it belongs to a different cycle than the caller's: a clean rollback
+// reported as a stuck delivery, or a stuck one reported clean.
+func TestStopCycleReportsOnTheCycleItNamed(t *testing.T) {
+	h := newGateHarness(t, `test receiver "two cycles"`)
+	h.obeyRead = true
+
+	require.NoError(t, h.start(1))
+	first := h.cycleID()
+	h.waitEntered(1)
+	require.NoError(t, h.gate.Stop(nil))
+	h.waitExited(1)
+	h.waitQuiet()
+
+	// The second cycle's delivery is one nothing can interrupt. Set after the
+	// first reader has gone, so no reader is reading the flag as it changes.
+	h.obeyRead = false
+	require.NoError(t, h.start(1))
+	second := h.cycleID()
+	h.waitEntered(1)
+
+	ctx, cancel := context.WithTimeout(context.Background(), shortDeadline)
+	defer cancel()
+	require.Error(t, h.gate.Drain(ctx, nil))
+	require.ErrorIs(t, h.gate.StopCycle(second, nil), ErrStillDelivering,
+		"the second cycle's own owner is told its delivery overran")
+
+	assert.NoError(t, h.gate.StopCycle(first, nil),
+		"the first cycle's readers finished long ago, whatever the second's are doing")
+}
+
+// A stale id stops nothing even while a Start is installing a cycle alongside
+// it, which is the ordering the rollback in vinculum-rabbitmq#27 got wrong.
+//
+// Under -race, and many times, because the two run concurrently in the client:
+// the recovery's rollback and the reconnect's setup are separate goroutines.
+func TestStopCycleNeverTakesACycleItDidNotInstall(t *testing.T) {
+	for i := 0; i < 200; i++ {
+		h := newGateHarness(t, `test receiver "raced"`)
+		h.obeyRead = true
+
+		require.NoError(t, h.start(1))
+		stale := h.cycleID()
+		h.waitEntered(1)
+		require.NoError(t, h.gate.Stop(nil))
+		h.waitExited(1)
+
+		var retires atomic.Int64
+		var startErr error
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); startErr = h.start(1) }()
+		go func() {
+			defer wg.Done()
+			_ = h.gate.StopCycle(stale, func(bool) { retires.Add(1) })
+		}()
+		wg.Wait()
+
+		require.NoError(t, startErr, "the previous Stop had finished, so the Start must succeed")
+		require.Zero(t, retires.Load(), "the stale id must never retire the cycle the Start installed")
+		require.ErrorIs(t, h.gate.StartRefusal(), ErrAlreadyStarted,
+			"the installed cycle must still be installed")
+
+		h.releaseLoops()
+		require.NoError(t, h.gate.Stop(nil))
+	}
+}
+
+// A rollback racing a reconnect — the client's two goroutines, as they actually
+// run — never ends the cycle the reconnect installed, whichever of them gets
+// there first.
+//
+// **What this does not prove**, said rather than implied by its presence: that
+// the id match and the take are one critical section. Splitting them leaves a
+// window between deciding "this cycle is mine" and acting on it, and reaching it
+// needs the other goroutine's whole Stop — including its readers' exit — plus
+// its Start to land between two adjacent lock acquisitions. The mutation that
+// splits them passes this test 500 times over. The single critical section in
+// stop() is argued from the code, and widening the window to prove it would
+// mean a test-only hook in the gate.
+func TestStopCycleRacingAStopAndARestart(t *testing.T) {
+	for i := 0; i < 500; i++ {
+		h := newGateHarness(t, `test receiver "raced restart"`)
+		h.obeyRead = true
+
+		require.NoError(t, h.start(1))
+		id := h.cycleID()
+		h.waitEntered(1)
+
+		var startErr error
+		var wg sync.WaitGroup
+		wg.Add(2)
+		// The cycle's own owner, rolling back.
+		go func() { defer wg.Done(); _ = h.gate.StopCycle(id, nil) }()
+		// A reconnect: ends whatever is there and installs its own.
+		go func() {
+			defer wg.Done()
+			_ = h.gate.Stop(nil)
+			startErr = h.start(1)
+		}()
+		wg.Wait()
+
+		if startErr == nil {
+			require.ErrorIs(t, h.gate.StartRefusal(), ErrAlreadyStarted,
+				"the rollback must not have ended the cycle the reconnect installed")
+		}
+
+		h.releaseLoops()
+		_ = h.gate.Stop(nil)
+	}
 }

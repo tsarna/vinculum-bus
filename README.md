@@ -162,7 +162,7 @@ g := bus.NewDrainGate(`mqtt receiver "sensors"`)   // the name prefixes every er
 if err := g.StartRefusal(); err != nil {
     return err
 }
-err := g.Start(lifeCtx, 1, func(readCtx, workCtx context.Context) {
+cycle, err := g.Start(lifeCtx, 1, func(readCtx, workCtx context.Context) {
     for {
         select {
         case <-readCtx.Done():
@@ -200,6 +200,24 @@ says whether it managed it; the gate cancels as the backstop when it did not.
 tokens it handed out, committing what it still can — run once, on the goroutine
 that owned the cycle, before any other `Stop` is released.
 
+`Stop` ends whichever cycle is installed when it runs, which is what a client
+shutting down means. A caller undoing *its own* work means something narrower,
+and says so with the `CycleID` its `Start` returned:
+
+```go
+// A connect rolling back, or a recovery whose connection was replaced under
+// it. Ends the cycle this caller installed, and leaves a newer one alone.
+if err := g.StopCycle(cycle, retire); err != nil {
+    logger.Warn("stopped with work in flight", zap.Error(err))
+}
+```
+
+In a client where several paths start receivers — a connect, a channel recovery,
+a reconnect, each on its own goroutine — `Stop` is how one path comes to end a
+cycle another has just installed. The receiver is then registered with its broker
+and reading nothing, and because the channel is healthy, nothing restarts it: the
+queue is silently not consumed.
+
 Draining is terminal: `Start` afterwards returns `ErrDrained`, because a
 client's reconnect and recovery paths both end in `Start`, and anything short of
 a permanent refusal leaves a window in which one of them goes back to consuming
@@ -207,8 +225,9 @@ during the phase that waits for it to have stopped. A `Start` that arrives while
 a `Stop` is still finishing with the previous cycle gets `ErrStopping` instead,
 which is transient. The caller that sees it is not the one that has to wait it
 out — the `Stop` belongs to the recovery goroutine, not the reconnect — so the
-way to wait is to call `Stop` and retry: a `Stop` that finds the cycle already
-taken waits for the owner to finish with it.
+way to wait is `AwaitStopped(ctx)` and retry. Not `Stop` and retry: a `Stop` does
+wait for the owner, but a `Stop` is not a wait, and if the refusal clears first
+it ends whatever cycle is current by then.
 
 `StartRefusal()` is how to ask in advance, and it returns the error rather than a
 bool because that distinction is the point: a caller that collapses `ErrStopping`
