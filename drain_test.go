@@ -1505,6 +1505,85 @@ func TestStopCycleReportsOnTheCycleItNamed(t *testing.T) {
 		"the first cycle's readers finished long ago, whatever the second's are doing")
 }
 
+// An untied Stop that waited out another Stop reports on the cycle it waited
+// for, not on whichever cycle the gate published last. Once the owner has
+// finished, a Start and a Drain can install and publish a second cycle before
+// the waiter is scheduled, and that cycle's overrunning delivery is not the
+// waiter's news.
+//
+// The same stale report StopCycle avoids by answering from the cycle it named.
+// Pre-existing in the untied path, and the id makes the same answer available
+// there: the cycle the waiter waited on is the one it should report.
+//
+// Reachable only by scheduling, so the restart runs on the very goroutine whose
+// close(retired) released the waiter: under GOMAXPROCS=1 it still holds the
+// processor and reaches its Drain's publish before the waiter wakes. Reverting
+// the fix fails every one of these iterations under GOMAXPROCS=1 and about half
+// of them at default parallelism, so the window is not a theoretical one.
+func TestASecondStopReportsOnTheCycleItWaitedFor(t *testing.T) {
+	for i := 0; i < 20; i++ {
+		g := NewDrainGate(`test receiver "stale second stop"`)
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		_, err := g.Start(context.Background(), 1, func(readCtx, workCtx context.Context) {
+			close(entered)
+			<-release // a delivery no cancellation can interrupt
+		})
+		require.NoError(t, err)
+		<-entered
+
+		// The second cycle's reader, stuck in the same way, so its drain has to
+		// give up and the gate is left publishing an overrunning delivery.
+		stuck := make(chan struct{})
+		second := make(chan struct{})
+
+		// The owner. It takes the cycle, waits out the delivery, and then —
+		// still on the goroutine whose close(retired) released the waiter —
+		// restarts and drains, which is what puts a newer cycle in
+		// stillDelivering while the waiter is on its way to read it.
+		owner := make(chan error, 1)
+		go func() {
+			stopErr := g.Stop(nil)
+			if _, err := g.Start(context.Background(), 1, func(readCtx, workCtx context.Context) {
+				close(second)
+				<-stuck
+			}); err != nil {
+				owner <- err
+				return
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), shortDeadline)
+			defer cancel()
+			_ = g.Drain(ctx, nil)
+			owner <- stopErr
+		}()
+		require.Eventually(t, func() bool { return errors.Is(g.StartRefusal(), ErrStopping) },
+			settleWait, time.Millisecond, "the owner should have taken the cycle")
+
+		// The waiter, behind the owner on that cycle's retired.
+		waiter := make(chan error, 1)
+		go func() { waiter <- g.Stop(nil) }()
+		time.Sleep(time.Millisecond)
+
+		// Let the first cycle's delivery finish, cleanly. Whatever the second
+		// cycle's readers are doing, the waiter's answer is about this one.
+		close(release)
+		require.NoError(t, <-owner)
+		<-second
+
+		assert.NoError(t, <-waiter,
+			"the cycle the waiter waited on finished delivering; a later cycle's overrun is not its news")
+
+		// The gaveUp the second cycle's drain closed outranks a finished loop, so
+		// let the gate notice the reader before stopping it: this Stop is
+		// cleanup, and its answer is not the one under test.
+		close(stuck)
+		require.Eventually(t, func() bool { return !g.stillRunning() }, settleWait, time.Millisecond,
+			"the second cycle's reader should have finished")
+		require.NoError(t, g.Stop(nil))
+	}
+}
+
 // A stale id stops nothing even while a Start is installing a cycle alongside
 // it, which is the ordering the rollback in vinculum-rabbitmq#27 got wrong.
 //

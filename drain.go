@@ -160,7 +160,9 @@ type hook struct{ cancel context.CancelFunc }
 // the cycle it started and leave a newer one alone. See StopCycle.
 //
 // Distinct for every Start, comparable, and safe to keep after the cycle has
-// gone — it names a cycle rather than holding anything of it open.
+// gone: what it keeps reachable is the cycle's own bookkeeping — a few channels
+// and the cancel funcs of contexts a stop has already cancelled — and nothing
+// that has to be released or that holds any resource of the receiver's open.
 //
 // The zero value names no cycle, and StopCycle rejects it rather than reading it
 // as "whatever is current". A caller holding one either never captured the id or
@@ -832,6 +834,12 @@ func (g *DrainGate) Stop(retire func(abandoned bool)) error {
 // touches the gate at all. A StopCycle that owns nothing leaves the current
 // cycle's drain alone, which is the whole point.
 //
+// So pass the receiver's own retire, not one closed over this caller's work:
+// in the other two cases the retire that runs is the one the Stop that took the
+// cycle passed, and anything only this call knew how to release is never
+// released. Settle tokens belong to the cycle, which is why every caller in
+// practice passes the same func.
+//
 // The error reports on the *named* cycle: ErrStillDelivering, wrapped, if its
 // readers never finished, and nil if they did, whatever some later cycle is
 // doing. A zero CycleID is an error rather than a no-op; see CycleID.
@@ -879,9 +887,9 @@ func (g *DrainGate) stop(want *cycle, retire func(abandoned bool)) error {
 	if want != nil && cyc != want {
 		// Not this caller's to end. Read under the same lock that installs a
 		// cycle and takes one, so the answer cannot be a cycle that was
-		// replaced while this call was deciding what to do about it — §6's rule
-		// that a decision gating an action is taken under the action's own
-		// lock, where the action here is declining to act.
+		// replaced while this call was deciding what to do about it. A decision
+		// that gates an action is taken under the lock the action itself takes,
+		// and the action here is declining to act.
 		retiring := g.retiring
 		g.mu.Unlock()
 
@@ -938,6 +946,13 @@ func (g *DrainGate) stop(want *cycle, retire func(abandoned bool)) error {
 		// bounded shutdown is Drain(ctx) and then Stop.
 		if retiring != nil {
 			<-retiring.retired
+			// Report on the cycle this call waited for, not on whichever cycle a
+			// Drain or a Stop published last. Once the owner has finished, a
+			// Start and a Drain can have stored a newer cycle's done before this
+			// line is reached, and that cycle's stuck delivery is not this
+			// caller's news. Same reason a stale StopCycle answers from the cycle
+			// it named.
+			return g.stillRunningOn(retiring)
 		}
 		return g.stoppedWithDeliveryRunning()
 	}
@@ -987,11 +1002,12 @@ func (g *DrainGate) stoppedWithDeliveryRunning() error {
 	return g.wrap(fmt.Errorf("stopped while %w", ErrStillDelivering))
 }
 
-// stillRunningOn is stoppedWithDeliveryRunning for a StopCycle that owned
-// nothing: it answers for the cycle the caller named rather than for whichever
-// cycle a Drain or a Stop published last.
+// stillRunningOn is stoppedWithDeliveryRunning for a stop that owned nothing
+// but knows which cycle its answer is about: it reports on that cycle rather
+// than on whichever cycle a Drain or a Stop published last.
 //
-// The distinction is the point of having the id. After a restart
+// The distinction is the point of having the id, and it holds equally for an
+// untied Stop that waited out the cycle's owner. After a restart
 // stillDelivering holds a later cycle, and reporting that to this caller would
 // put another cycle's stuck delivery in its error — or, the other way round,
 // call its own abandoned delivery clean.

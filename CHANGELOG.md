@@ -43,6 +43,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in microseconds rather than over a reconnect backoff. Unlike `Stop`-as-a-wait
   it takes a `ctx`, which the connect path that retries already holds.
 
+### Fixed
+
+- **A `Stop` that waited out another `Stop` now reports on the cycle it waited
+  for**, rather than on whichever cycle a `Drain` or a `Stop` published last.
+  Once the owner has finished, a `Start` and a `Drain` can install and publish a
+  second cycle before the waiter is scheduled, and the waiter would then return
+  that cycle's overrunning delivery as `ErrStillDelivering` — or, the other way
+  round, call its own abandoned delivery clean. The same stale report
+  `StopCycle` avoids, in the untied path, which the cycle identity makes
+  answerable there too.
+
 ## [0.22.0] - 2026-12-01
 
 ### Added
