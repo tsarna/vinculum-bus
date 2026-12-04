@@ -7,6 +7,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`DrainGate.Start` returns the `CycleID` of the cycle it installed**, so a
+  caller can end the cycle it started rather than whichever one is installed
+  when it gets around to stopping. Breaking: take the extra return value.
+
+  The paths that start a receiver are not the paths that own it. A client opens
+  channels on a connect, repairs one on a channel error and replaces all of them
+  on a reconnect, each on its own goroutine, and each has to be able to undo what
+  it did. With only `Stop`, whichever ran last ends the cycle another had just
+  installed, and the receiver is left registered with its broker and reading
+  nothing — the channel is healthy, so no close notification fires, and nothing
+  restarts it until the next channel error. The queue is silently not consumed.
+  Found in review of the RabbitMQ port, as vinculum-rabbitmq#27.
+
+### Added
+
+- **`DrainGate.StopCycle(id, retire)`** — `Stop` confined to the cycle the
+  caller installed. Identical to `Stop` where it owns that cycle; where another
+  `Stop` has taken it and is still finishing, it waits for that `Stop`, retire
+  included, because the caller's next act is usually on the resources its loop
+  was reading from; and where the cycle is gone and retired, it does nothing. It
+  reports on the cycle it was given rather than on whichever one a `Drain` or a
+  `Stop` published last, so a clean rollback is no longer reported as a stuck
+  delivery after a restart. A zero `CycleID` is an error, not a quiet no-op.
+
+  `Stop` is unchanged and still ends whatever is current, which is what a client
+  shutting down, or a recovery clearing the ground before its own `Start`, means.
+
+- **`DrainGate.AwaitStopped(ctx)`** — a bounded wait for a `Stop` still
+  finishing with a previous cycle, which is the condition `ErrStopping` reports.
+  It replaces that error's documented remedy: "call `Stop` and retry" was advice
+  to make an untied stop, and is how vinculum-rabbitmq#27 came to be reachable
+  in microseconds rather than over a reconnect backoff. Unlike `Stop`-as-a-wait
+  it takes a `ctx`, which the connect path that retries already holds.
+
+### Fixed
+
+- **A `Stop` that waited out another `Stop` now reports on the cycle it waited
+  for**, rather than on whichever cycle a `Drain` or a `Stop` published last.
+  Once the owner has finished, a `Start` and a `Drain` can install and publish a
+  second cycle before the waiter is scheduled, and the waiter would then return
+  that cycle's overrunning delivery as `ErrStillDelivering` — or, the other way
+  round, call its own abandoned delivery clean. The same stale report
+  `StopCycle` avoids, in the untied path, which the cycle identity makes
+  answerable there too.
+
 ## [0.22.0] - 2026-12-01
 
 ### Added
