@@ -43,10 +43,13 @@ var ErrAlreadyStarted = errors.New("already started")
 // its recovery run on separate goroutines, and the Stop belongs to the other
 // one.
 //
-// To wait for it, call Stop and retry: a Stop that finds the cycle already taken
-// waits for the owner to finish with it, including the owner's retire, and is
-// bounded by whatever bounded the drain before it. Its error describes the
-// previous cycle's delivery, not the Start about to be retried.
+// To wait for it, call AwaitStopped and retry.
+//
+// **Not Stop-then-retry.** A Stop that finds the cycle already taken does wait
+// for the owner, which is what makes it look like a wait. It is not one: the
+// Stop the caller was refused by can finish in the meantime, and the Stop then
+// takes whatever cycle is current — which is some other path's, freshly
+// installed, on a connection the caller knows nothing about. See StopCycle.
 //
 // It exists because a Stop gives up the cycle before it waits for the readers,
 // so that a stuck delivery cannot keep a second Stop waiting indefinitely. A
@@ -117,6 +120,17 @@ type Abandon func()
 type cycle struct {
 	done chan struct{}
 
+	// retired is closed by the Stop that took this cycle, once that Stop has
+	// finished with it — including its retire hook. Made and published under
+	// DrainGate.mu by that Stop, together with DrainGate.retiring, so a waiter
+	// that found this cycle retiring can read the channel safely off the lock.
+	// Nil until then, and never reassigned: a cycle is taken once.
+	//
+	// It lives here rather than on the gate because it is this cycle's state.
+	// A waiter wants to know that the Stop which took *its* cycle has finished,
+	// and a gate-wide field answers for whichever cycle was taken last.
+	retired chan struct{}
+
 	// readers is how many of the goroutines Start spawned have not yet
 	// returned. Guarded by DrainGate.mu, and set before any of them is
 	// spawned: a count raised after the fact has a window in which a drain
@@ -141,6 +155,33 @@ type cycle struct {
 // because funcs are not comparable and the gate has to recognise its own.
 type hook struct{ cancel context.CancelFunc }
 
+// CycleID names the read cycle one Start installed, so that a caller can end
+// the cycle it started and leave a newer one alone. See StopCycle.
+//
+// Distinct for every Start, comparable, and safe to keep after the cycle has
+// gone: what it keeps reachable is the cycle's own bookkeeping — a few channels
+// and the cancel funcs of contexts a stop has already cancelled — and nothing
+// that has to be released or that holds any resource of the receiver's open.
+//
+// The zero value names no cycle, and StopCycle rejects it rather than reading it
+// as "whatever is current". A caller holding one either never captured the id or
+// has already given the cycle up, and both are the mistake a scoped stop exists
+// to prevent.
+// The gate is carried so that StopCycle can refuse an id from another gate.
+// Cycles are distinct across gates, so such an id would never match the current
+// cycle and would fall through to the stale-id answer — which would be read off
+// another receiver's cycle and reported under this one's name.
+type CycleID struct {
+	g *DrainGate
+	c *cycle
+}
+
+// Valid reports whether id names a cycle, which is false only for the zero
+// value. It says that a Start once succeeded, not that the cycle is still
+// installed: it stays true after the cycle has been stopped. For "is anything
+// running now", ask the gate — StartRefusal.
+func (id CycleID) Valid() bool { return id.c != nil }
+
 // DrainGate carries the lifecycle every receiver shares: two contexts, the
 // bookkeeping a bounded drain needs, and the count of what is still owed.
 //
@@ -148,11 +189,20 @@ type hook struct{ cancel context.CancelFunc }
 // safe to call out of order, twice, or not at all, and each says what it found
 // rather than assuming what went before. Create one with NewDrainGate.
 //
+// A caller undoing its own work — a connect rolling back, a recovery whose
+// connection was replaced — ends the cycle it installed with StopCycle rather
+// than Stop. Stop ends whichever cycle is installed when it runs, which in a
+// client with several goroutines that start receivers is not the same thing.
+//
 // # Never call a gate from inside its own loop or retire
 //
 // Drain and Stop wait for the readers to return, so a reader that stops its own
 // receiver waits for itself. retire runs before a second Stop is released, so a
-// retire that stops again waits for the Stop it is part of. Both hang, and a
+// retire that stops again waits for the Stop it is part of — and so does a
+// retire that calls AwaitStopped, which waits on a channel its own Stop closes
+// once the retire it is running has returned. That one is worth naming because
+// ErrStopping's remedy invites it: the wait belongs in the connect path that was
+// refused, not in the teardown the refusal is waiting for. Both hang, and a
 // Drain called from a reader does worse than hang the one goroutine: it burns
 // its whole budget and then gives up on the cycle, and every later waiter gives
 // up with it. Start does not hang, but it is refused — it finds the cycle it is
@@ -186,15 +236,20 @@ type DrainGate struct {
 	// cycle can be started for its verdict to be wrongly applied to.
 	drained bool
 
-	// retired is closed by the Stop that took the current cycle, once that
-	// Stop has finished with it — including its retire hook. A second Stop
-	// waits on this rather than on the cycle itself: its caller may start the
+	// retiring is the cycle a Stop has taken and not yet finished with,
+	// including its retire hook. A second Stop waits on that cycle's retired
+	// channel rather than on the cycle's own done: its caller may start the
 	// receiver again straight afterwards, and work the owner does after the
 	// loop has gone must not land on the cycle after it. Nil'd by that owner,
-	// so a later Stop with nothing to wait for does not find a closed channel
-	// from a cycle two generations back and report a stop that stopped
-	// nothing. Guarded by mu.
-	retired chan struct{}
+	// so a later Stop with nothing to wait for does not wait on a channel from
+	// a cycle two generations back and report a stop that stopped nothing.
+	// Guarded by mu.
+	//
+	// It is the cycle rather than only its channel because StopCycle has to
+	// tell "another Stop is finishing with the cycle I installed" — wait for it
+	// — from "another Stop is finishing with somebody else's" — which is not
+	// this caller's business and must not be waited on under its deadline.
+	retiring *cycle
 
 	// stopHook cancels a StopReader that is still in flight. Guarded by mu.
 	stopHook *hook
@@ -332,16 +387,21 @@ func (g *DrainGate) StartRefusal() error {
 // critical section, so a drain cannot land between them; it can land during the
 // registration, and then Start refuses a receiver the drain has already answered
 // for.
-func (g *DrainGate) Start(parent context.Context, readers int, loop func(readCtx, workCtx context.Context)) error {
+//
+// The CycleID it returns names the cycle it installed. Keep it, and end that
+// cycle with StopCycle rather than Stop wherever the caller is undoing its own
+// work — a connect rolling back, a recovery finding its connection replaced.
+// Zero on every refusal, and there is nothing to stop.
+func (g *DrainGate) Start(parent context.Context, readers int, loop func(readCtx, workCtx context.Context)) (CycleID, error) {
 	if readers < 1 {
 		// Not normalised to one. A cycle with no readers has a done channel
 		// nothing will ever close, so every drain burns its whole deadline,
 		// every stop reports a delivery still running, and the refusal is
 		// permanent — a configuration error that presents as a hung shutdown.
-		return g.wrap(fmt.Errorf("start: readers must be at least 1, not %d", readers))
+		return CycleID{}, g.wrap(fmt.Errorf("start: readers must be at least 1, not %d", readers))
 	}
 	if loop == nil {
-		return g.wrap(errors.New("start: loop must not be nil"))
+		return CycleID{}, g.wrap(errors.New("start: loop must not be nil"))
 	}
 
 	workCtx, stopWork := context.WithCancel(parent)
@@ -361,7 +421,7 @@ func (g *DrainGate) Start(parent context.Context, readers int, loop func(readCtx
 		// registered with its parent for as long as the parent lives.
 		stopRead()
 		stopWork()
-		return err
+		return CycleID{}, err
 	}
 	g.cur = cyc
 	// stillDelivering is deliberately left as it is. refuseStart has already
@@ -381,7 +441,7 @@ func (g *DrainGate) Start(parent context.Context, readers int, loop func(readCtx
 			loop(readCtx, workCtx)
 		}()
 	}
-	return nil
+	return CycleID{g: g, c: cyc}, nil
 }
 
 // refuseStart reports why a cycle may not be installed, or nil when one may.
@@ -411,7 +471,7 @@ func (g *DrainGate) refuseStart() error {
 	if g.cur != nil {
 		return g.wrap(ErrAlreadyStarted)
 	}
-	if g.retired != nil {
+	if g.retiring != nil {
 		return g.wrap(ErrStopping)
 	}
 	return nil
@@ -496,6 +556,10 @@ func (g *DrainGate) giveUp(done chan struct{}) {
 // the loop it is draining, or from a retire; see DrainGate.
 //
 // Terminal: Start refuses afterwards, including on a gate that had not started.
+//
+// Not scoped to a cycle, and deliberately — there is no DrainCycle to go with
+// StopCycle. A drain is the receiver shutting down rather than one cycle of it
+// ending, which is the same reason it is terminal.
 func (g *DrainGate) Drain(ctx context.Context, stopReading StopReader) error {
 	g.mu.Lock()
 	// Recorded first and under the lock Start takes, so a receiver that has not
@@ -738,15 +802,142 @@ func (g *DrainGate) awaitTakenElsewhere(ctx context.Context) error {
 // the answer, as Drain's do. Not safe from inside the loop it is stopping, or
 // from the retire it is running; see DrainGate. Returns ErrStillDelivering,
 // wrapped, when it left a delivery running.
+//
+// # Whatever is current is a choice
+//
+// This stops the cycle that is installed when it runs, which is not necessarily
+// the one its caller started. That is right for a caller whose business is the
+// receiver rather than one cycle of it — a client shutting down, or a recovery
+// making sure whatever came before is gone before it starts its own. It is wrong
+// for a caller undoing its own work, and in a client where several paths start
+// receivers it is how one path comes to end another's cycle. Those callers want
+// StopCycle.
 func (g *DrainGate) Stop(retire func(abandoned bool)) error {
+	return g.stop(nil, retire)
+}
+
+// StopCycle is Stop confined to one cycle: the one this caller installed, named
+// by the CycleID its Start returned. A newer cycle is left alone.
+//
+// It exists because the paths that start a receiver are not the paths that own
+// it. A client opens channels on a connect, repairs one on a channel error and
+// replaces all of them on a reconnect, each on its own goroutine, and each has
+// to be able to undo what it did — a connect cleaning up a later failure, a
+// recovery finding its connection replaced under it. With Stop, whichever of
+// them ran last ends the cycle another had just installed, and the receiver is
+// left registered with its broker and reading nothing: the channel is healthy,
+// so no close notification fires, and nothing restarts it until the next channel
+// error. The queue is silently not consumed.
+//
+// Three cases, decided under the lock that takes the cycle:
+//
+//   - This caller's cycle is the one installed: identical to Stop, retire and
+//     all.
+//   - Another Stop has taken this caller's cycle and is still finishing with
+//     it: wait for that Stop, including its retire, then report on this cycle.
+//     The caller's next act is usually on the resources its loop was reading
+//     from, so it must not return while that loop is alive.
+//   - Neither: this caller's cycle is gone and the Stop that took it has
+//     finished — Start cannot install a cycle until that is true — so there is
+//     nothing to do and nothing to wait for.
+//
+// Only the first case runs retire, cancels a drain's in-flight StopReader, or
+// touches the gate at all. A StopCycle that owns nothing leaves the current
+// cycle's drain alone, which is the whole point.
+//
+// So pass the receiver's own retire, not one closed over this caller's work:
+// in the other two cases the retire that runs is the one the Stop that took the
+// cycle passed, and anything only this call knew how to release is never
+// released. Settle tokens belong to the cycle, which is why every caller in
+// practice passes the same func.
+//
+// The error reports on the *named* cycle: ErrStillDelivering, wrapped, if its
+// readers never finished, and nil if they did, whatever some later cycle is
+// doing. A zero CycleID is an error rather than a no-op, and so is one another
+// gate's Start returned; see CycleID.
+func (g *DrainGate) StopCycle(id CycleID, retire func(abandoned bool)) error {
+	if id.c == nil {
+		return g.wrap(errors.New("stop: zero CycleID names no cycle"))
+	}
+	if id.g != g {
+		// An unnamed gate has no identity to report, and wrap already drops the
+		// prefix for one, so say which gate it is only when it can be said.
+		whose := "another gate"
+		if id.g.name != "" {
+			whose = id.g.name
+		}
+		return g.wrap(fmt.Errorf("stop: CycleID belongs to %s, not this one", whose))
+	}
+	return g.stop(id.c, retire)
+}
+
+// AwaitStopped waits, bounded by ctx, for a Stop that is still finishing with a
+// previous cycle — which is exactly the condition ErrStopping reports, and the
+// only one it answers. It stops nothing and installs nothing.
+//
+// A Start refused that way is worth retrying, and this is how to wait for it:
+// Stop would wait too, but a Stop is not a wait, and the cycle it ends if the
+// refusal clears first is some other path's. Returns nil when there is nothing
+// to wait for, or once the owner has finished — including an owner that gave up
+// on a stuck delivery, since a drain that timed out releases it.
+//
+// Advisory, like Drained and StartRefusal: the answer can be stale by the time
+// Start reads it, and another Stop can arrive in between. Retry on what Start
+// returns, not on the strength of this.
+func (g *DrainGate) AwaitStopped(ctx context.Context) error {
+	g.mu.Lock()
+	retiring := g.retiring
+	g.mu.Unlock()
+
+	if retiring == nil {
+		return nil
+	}
+	// One wait, and then one decision, for the reason the drain's waits give:
+	// the two events arrive together as a matter of course rather than as a
+	// rarity. A caller waiting out a stop is usually a connect retrying on a
+	// budget it shares with everything else it has to do, so its deadline lands
+	// on the stop it was waiting for often enough to matter — and an answer
+	// taken from inside the arm would report the wait it was given as a
+	// timeout, sending it back to a backoff it had just earned its way out of.
+	select {
+	case <-retiring.retired:
+	case <-ctx.Done():
+	}
+
+	if closed(retiring.retired) {
+		return nil
+	}
+	return g.wrap(fmt.Errorf("await stopped: %w", ctx.Err()))
+}
+
+// stop is Stop and StopCycle both. want is the cycle the caller is entitled to
+// end, or nil for whichever is installed now.
+func (g *DrainGate) stop(want *cycle, retire func(abandoned bool)) error {
 	g.mu.Lock()
 	cyc := g.cur
-	retired := g.retired
+	if want != nil && cyc != want {
+		// Not this caller's to end. Read under the same lock that installs a
+		// cycle and takes one, so the answer cannot be a cycle that was
+		// replaced while this call was deciding what to do about it. A decision
+		// that gates an action is taken under the lock the action itself takes,
+		// and the action here is declining to act.
+		retiring := g.retiring
+		g.mu.Unlock()
+
+		if retiring == want {
+			// Another Stop owns it and is still finishing. Safe to read off the
+			// lock: retired was published under it, before retiring was.
+			<-want.retired
+		}
+		return g.stillRunningOn(want)
+	}
+
+	var retiring *cycle
 	h := g.stopHook
 	g.stopHook = nil
 	if cyc != nil {
-		retired = make(chan struct{})
-		g.retired = retired
+		cyc.retired = make(chan struct{})
+		g.retiring = cyc
 		done := cyc.done
 		// Published under the lock that took the cycle, for the same reason
 		// Drain publishes it: a concurrent Drain or Stop reads the two
@@ -754,6 +945,8 @@ func (g *DrainGate) Stop(retire func(abandoned bool)) error {
 		// wait for.
 		g.stillDelivering.Store(&done)
 		g.cur = nil
+	} else {
+		retiring = g.retiring
 	}
 	g.mu.Unlock()
 
@@ -782,8 +975,15 @@ func (g *DrainGate) Stop(retire func(abandoned bool)) error {
 		// owner's is. A Stop with no Drain before it waits for the work in
 		// flight however long it runs, and a second Stop waits with it. The
 		// bounded shutdown is Drain(ctx) and then Stop.
-		if retired != nil {
-			<-retired
+		if retiring != nil {
+			<-retiring.retired
+			// Report on the cycle this call waited for, not on whichever cycle a
+			// Drain or a Stop published last. Once the owner has finished, a
+			// Start and a Drain can have stored a newer cycle's done before this
+			// line is reached, and that cycle's stuck delivery is not this
+			// caller's news. Same reason a stale StopCycle answers from the cycle
+			// it named.
+			return g.stillRunningOn(retiring)
 		}
 		return g.stoppedWithDeliveryRunning()
 	}
@@ -793,11 +993,11 @@ func (g *DrainGate) Stop(retire func(abandoned bool)) error {
 	// land on the cycle while the owner is still finishing with it.
 	defer func() {
 		g.mu.Lock()
-		if g.retired == retired {
-			g.retired = nil
+		if g.retiring == cyc {
+			g.retiring = nil
 		}
 		g.mu.Unlock()
-		close(retired)
+		close(cyc.retired)
 	}()
 
 	// Cancelling work cancels reading with it: the read context is derived from
@@ -828,6 +1028,22 @@ func (g *DrainGate) Stop(retire func(abandoned bool)) error {
 
 func (g *DrainGate) stoppedWithDeliveryRunning() error {
 	if !g.stillRunning() {
+		return nil
+	}
+	return g.wrap(fmt.Errorf("stopped while %w", ErrStillDelivering))
+}
+
+// stillRunningOn is stoppedWithDeliveryRunning for a stop that owned nothing
+// but knows which cycle its answer is about: it reports on that cycle rather
+// than on whichever cycle a Drain or a Stop published last.
+//
+// The distinction is the point of having the id, and it holds equally for an
+// untied Stop that waited out the cycle's owner. After a restart
+// stillDelivering holds a later cycle, and reporting that to this caller would
+// put another cycle's stuck delivery in its error — or, the other way round,
+// call its own abandoned delivery clean.
+func (g *DrainGate) stillRunningOn(c *cycle) error {
+	if closed(c.done) {
 		return nil
 	}
 	return g.wrap(fmt.Errorf("stopped while %w", ErrStillDelivering))
