@@ -1417,6 +1417,86 @@ func TestStopCycleRefusesAZeroCycleID(t *testing.T) {
 	assert.True(t, h.cycleID().Valid())
 }
 
+// One wait, and then one decision — AwaitStopped's share of the rule the drain's
+// waits state twice. An answer computed inside a select arm is an answer that
+// depends on which of two ready channels the runtime happened to pick, and a
+// caller waiting out a stop is a connect on a deadline it shares with
+// everything else it has to do: told "timeout" for a wait that succeeded, it
+// returns to a backoff it had just earned its way out of.
+//
+// The construction makes nil the only correct answer. The context is cancelled
+// *after* the owner's Stop has returned, so retired is closed before ctx is
+// ever done, and every waiter — parked in its select, or still between reading
+// retiring and reaching it — must report the stop it was waiting for as
+// finished. Waiters are many and spawned late so that some are still in that
+// prologue when the two events land together.
+func TestAwaitStoppedPrefersTheStopItWaitedFor(t *testing.T) {
+	const waiters = 256
+
+	for i := 0; i < 20; i++ {
+		h := newGateHarness(t, `test receiver "both ready"`)
+
+		require.NoError(t, h.start(1))
+		h.waitEntered(1)
+
+		owned := make(chan error, 1)
+		go func() { owned <- h.gate.Stop(nil) }()
+		require.Eventually(t, func() bool {
+			return errors.Is(h.gate.StartRefusal(), ErrStopping)
+		}, settleWait, time.Millisecond, "the Stop should have taken the cycle")
+
+		ctx, cancel := context.WithCancel(context.Background())
+		errs := make(chan error, waiters)
+		for w := 0; w < waiters; w++ {
+			go func() { errs <- h.gate.AwaitStopped(ctx) }()
+		}
+
+		// retired closes inside the Stop this unblocks; the cancel follows it by
+		// microseconds, which is the window.
+		h.releaseLoops()
+		require.NoError(t, <-owned)
+		cancel()
+
+		for w := 0; w < waiters; w++ {
+			require.NoError(t, <-errs,
+				"iteration %d: the stop had finished before the context was cancelled, so no waiter may call it a timeout", i)
+		}
+	}
+}
+
+// An id from another gate is refused for the reason the zero one is. Cycles are
+// distinct across gates, so it would never match the current cycle: it would
+// fall through to the stale-id answer, which would be read off the other
+// receiver's cycle and reported under this one's name.
+func TestStopCycleRefusesAnotherGatesCycleID(t *testing.T) {
+	mine := newGateHarness(t, `test receiver "mine"`)
+	mine.obeyRead = true
+	require.NoError(t, mine.start(1))
+	mine.waitEntered(1)
+
+	// The other gate's cycle is deliberately left mid-delivery, so that the
+	// answer its id would have produced is one this gate must not give.
+	theirs := newGateHarness(t, `test receiver "theirs"`)
+	require.NoError(t, theirs.start(1))
+	theirs.waitEntered(1)
+	ctx, cancel := context.WithTimeout(context.Background(), shortDeadline)
+	defer cancel()
+	require.Error(t, theirs.gate.Drain(ctx, nil))
+
+	var retires atomic.Int64
+	err := mine.gate.StopCycle(theirs.cycleID(), func(bool) { retires.Add(1) })
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrStillDelivering,
+		"the other gate's overrunning delivery must not be answered for here")
+	assert.Contains(t, err.Error(), `test receiver "theirs"`, "the error says whose id it is")
+	assert.Contains(t, err.Error(), `test receiver "mine"`, "and which gate refused it")
+
+	assert.Zero(t, retires.Load())
+	assert.ErrorIs(t, mine.gate.StartRefusal(), ErrAlreadyStarted, "nothing of this gate's was stopped")
+	readCtx, _ := mine.contexts()
+	assert.NoError(t, readCtx.Err(), "nothing of this gate's was stopped")
+}
+
 // ErrStopping's remedy. A Start refused because another goroutine's Stop is
 // still finishing is worth retrying, and this is the wait for it: Stop would
 // also wait, but a Stop is not a wait — if the refusal clears first it ends

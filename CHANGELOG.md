@@ -54,6 +54,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `StopCycle` avoids, in the untied path, which the cycle identity makes
   answerable there too.
 
+- **`AwaitStopped` no longer reports a successful wait as a timeout** when the
+  stop it was waiting for and its own deadline land together. It took its answer
+  from inside the `select` arm the runtime happened to pick, against the rule
+  the drain's own waits state twice: one wait, and then one decision. A connect
+  following `ErrStopping`'s remedy would lose the coin flip and return to a
+  backoff it had just earned its way out of.
+
+- **`StopCycle` refuses a `CycleID` from another gate**, for the reason it
+  refuses the zero value. Cycles are distinct across gates, so such an id could
+  never match the current cycle: it fell through to the stale-id answer, which
+  was read off the other receiver's cycle and reported under this one's name.
+
 ## [0.22.0] - 2026-12-01
 
 ### Added

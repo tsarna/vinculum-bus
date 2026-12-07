@@ -45,12 +45,11 @@ var ErrAlreadyStarted = errors.New("already started")
 //
 // To wait for it, call AwaitStopped and retry.
 //
-// **Not Stop-then-retry**, which is what this said until a caller took the
-// advice. A Stop that finds the cycle already taken does wait for the owner, but
-// a Stop is not a wait: the one the caller was refused by can finish in the
-// meantime, and the Stop then takes whatever cycle is current — which is some
-// other path's, freshly installed, on a connection the caller knows nothing
-// about. See StopCycle.
+// **Not Stop-then-retry.** A Stop that finds the cycle already taken does wait
+// for the owner, which is what makes it look like a wait. It is not one: the
+// Stop the caller was refused by can finish in the meantime, and the Stop then
+// takes whatever cycle is current — which is some other path's, freshly
+// installed, on a connection the caller knows nothing about. See StopCycle.
 //
 // It exists because a Stop gives up the cycle before it waits for the readers,
 // so that a stuck delivery cannot keep a second Stop waiting indefinitely. A
@@ -168,11 +167,19 @@ type hook struct{ cancel context.CancelFunc }
 // as "whatever is current". A caller holding one either never captured the id or
 // has already given the cycle up, and both are the mistake a scoped stop exists
 // to prevent.
-type CycleID struct{ c *cycle }
+// The gate is carried so that StopCycle can refuse an id from another gate.
+// Cycles are distinct across gates, so such an id would never match the current
+// cycle and would fall through to the stale-id answer — which would be read off
+// another receiver's cycle and reported under this one's name.
+type CycleID struct {
+	g *DrainGate
+	c *cycle
+}
 
 // Valid reports whether id names a cycle, which is false only for the zero
-// value. For a receiver that keeps the id of the cycle it has installed, this is
-// "am I started" — advisorily, with the same caveat as Drained.
+// value. It says that a Start once succeeded, not that the cycle is still
+// installed: it stays true after the cycle has been stopped. For "is anything
+// running now", ask the gate — StartRefusal.
 func (id CycleID) Valid() bool { return id.c != nil }
 
 // DrainGate carries the lifecycle every receiver shares: two contexts, the
@@ -430,7 +437,7 @@ func (g *DrainGate) Start(parent context.Context, readers int, loop func(readCtx
 			loop(readCtx, workCtx)
 		}()
 	}
-	return CycleID{c: cyc}, nil
+	return CycleID{g: g, c: cyc}, nil
 }
 
 // refuseStart reports why a cycle may not be installed, or nil when one may.
@@ -842,10 +849,14 @@ func (g *DrainGate) Stop(retire func(abandoned bool)) error {
 //
 // The error reports on the *named* cycle: ErrStillDelivering, wrapped, if its
 // readers never finished, and nil if they did, whatever some later cycle is
-// doing. A zero CycleID is an error rather than a no-op; see CycleID.
+// doing. A zero CycleID is an error rather than a no-op, and so is one another
+// gate's Start returned; see CycleID.
 func (g *DrainGate) StopCycle(id CycleID, retire func(abandoned bool)) error {
 	if id.c == nil {
 		return g.wrap(errors.New("stop: zero CycleID names no cycle"))
+	}
+	if id.g != g {
+		return g.wrap(fmt.Errorf("stop: CycleID belongs to %s, not this gate", id.g.name))
 	}
 	return g.stop(id.c, retire)
 }
@@ -871,12 +882,22 @@ func (g *DrainGate) AwaitStopped(ctx context.Context) error {
 	if retiring == nil {
 		return nil
 	}
+	// One wait, and then one decision, for the reason the drain's waits give:
+	// the two events arrive together as a matter of course rather than as a
+	// rarity. A caller waiting out a stop is usually a connect retrying on a
+	// budget it shares with everything else it has to do, so its deadline lands
+	// on the stop it was waiting for often enough to matter — and an answer
+	// taken from inside the arm would report the wait it was given as a
+	// timeout, sending it back to a backoff it had just earned its way out of.
 	select {
 	case <-retiring.retired:
-		return nil
 	case <-ctx.Done():
-		return g.wrap(fmt.Errorf("await stopped: %w", ctx.Err()))
 	}
+
+	if closed(retiring.retired) {
+		return nil
+	}
+	return g.wrap(fmt.Errorf("await stopped: %w", ctx.Err()))
 }
 
 // stop is Stop and StopCycle both. want is the cycle the caller is entitled to
