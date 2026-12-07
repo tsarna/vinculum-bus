@@ -1601,6 +1601,7 @@ func TestStopCycleReportsOnTheCycleItNamed(t *testing.T) {
 // the fix fails every one of these iterations under GOMAXPROCS=1 and about half
 // of them at default parallelism, so the window is not a theoretical one.
 func TestASecondStopReportsOnTheCycleItWaitedFor(t *testing.T) {
+	waited := 0
 	for i := 0; i < 20; i++ {
 		g := NewDrainGate(`test receiver "stale second stop"`)
 
@@ -1640,9 +1641,15 @@ func TestASecondStopReportsOnTheCycleItWaitedFor(t *testing.T) {
 		require.Eventually(t, func() bool { return errors.Is(g.StartRefusal(), ErrStopping) },
 			settleWait, time.Millisecond, "the owner should have taken the cycle")
 
-		// The waiter, behind the owner on that cycle's retired.
+		// The waiter, behind the owner on that cycle's retired. The sleep gives
+		// it time to get there; tookACycle is what makes the test not depend on
+		// that, since retire runs only for a Stop that owned a cycle. A waiter
+		// slow enough to arrive after the restart owns the *second* cycle, is
+		// abandoned by that cycle's drain, and is right to say so — an answer
+		// indistinguishable from the bug, so that iteration is not one of these.
+		var tookACycle atomic.Bool
 		waiter := make(chan error, 1)
-		go func() { waiter <- g.Stop(nil) }()
+		go func() { waiter <- g.Stop(func(bool) { tookACycle.Store(true) }) }()
 		time.Sleep(time.Millisecond)
 
 		// Let the first cycle's delivery finish, cleanly. Whatever the second
@@ -1651,8 +1658,12 @@ func TestASecondStopReportsOnTheCycleItWaitedFor(t *testing.T) {
 		require.NoError(t, <-owner)
 		<-second
 
-		assert.NoError(t, <-waiter,
-			"the cycle the waiter waited on finished delivering; a later cycle's overrun is not its news")
+		waitErr := <-waiter
+		if !tookACycle.Load() {
+			waited++
+			assert.NoError(t, waitErr,
+				"the cycle the waiter waited on finished delivering; a later cycle's overrun is not its news")
+		}
 
 		// The gaveUp the second cycle's drain closed outranks a finished loop, so
 		// let the gate notice the reader before stopping it: this Stop is
@@ -1662,6 +1673,10 @@ func TestASecondStopReportsOnTheCycleItWaitedFor(t *testing.T) {
 			"the second cycle's reader should have finished")
 		require.NoError(t, g.Stop(nil))
 	}
+
+	// The skip above is a checked hole rather than a silent one: if every
+	// iteration took a cycle, the assertion ran on none of them.
+	require.NotZero(t, waited, "no iteration reached the waiter path")
 }
 
 // A stale id stops nothing even while a Start is installing a cycle alongside

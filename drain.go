@@ -198,7 +198,11 @@ func (id CycleID) Valid() bool { return id.c != nil }
 //
 // Drain and Stop wait for the readers to return, so a reader that stops its own
 // receiver waits for itself. retire runs before a second Stop is released, so a
-// retire that stops again waits for the Stop it is part of. Both hang, and a
+// retire that stops again waits for the Stop it is part of — and so does a
+// retire that calls AwaitStopped, which waits on a channel its own Stop closes
+// once the retire it is running has returned. That one is worth naming because
+// ErrStopping's remedy invites it: the wait belongs in the connect path that was
+// refused, not in the teardown the refusal is waiting for. Both hang, and a
 // Drain called from a reader does worse than hang the one goroutine: it burns
 // its whole budget and then gives up on the cycle, and every later waiter gives
 // up with it. Start does not hang, but it is refused — it finds the cycle it is
@@ -856,7 +860,13 @@ func (g *DrainGate) StopCycle(id CycleID, retire func(abandoned bool)) error {
 		return g.wrap(errors.New("stop: zero CycleID names no cycle"))
 	}
 	if id.g != g {
-		return g.wrap(fmt.Errorf("stop: CycleID belongs to %s, not this gate", id.g.name))
+		// An unnamed gate has no identity to report, and wrap already drops the
+		// prefix for one, so say which gate it is only when it can be said.
+		whose := "another gate"
+		if id.g.name != "" {
+			whose = id.g.name
+		}
+		return g.wrap(fmt.Errorf("stop: CycleID belongs to %s, not this one", whose))
 	}
 	return g.stop(id.c, retire)
 }
